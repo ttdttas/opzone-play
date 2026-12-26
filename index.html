@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>작전 구역</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #eef2ee; font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', 'Noto Sans KR', sans-serif; }
+  main { min-height: 100%; display: grid; place-content: center; justify-items: center; gap: 18px; padding: 24px; box-sizing: border-box; text-align: center; }
+  h1 { margin: 0; font-size: 44px; letter-spacing: 2px; color: #f0c02c; }
+  p { margin: 0; max-width: 30em; line-height: 1.6; color: #b9c0c8; word-break: keep-all; }
+  #bar { width: min(340px, 80vw); height: 10px; background: #22272d; border: 1px solid #3a424b; }
+  #bar i { display: block; height: 100%; width: 0; background: #f0c02c; }
+  button { font: inherit; font-weight: 700; padding: 10px 26px; background: #f0c02c; color: #14161a; border: 0; cursor: pointer; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>작전 구역</h1>
+  <p id="say" role="status">여는 중…</p>
+  <div id="bar" hidden><i></i></div>
+  <button id="again" hidden>다시 시도</button>
+</main>
+<script type="module">
+// 잠근 게임을 내려받아 링크에 든 열쇠로 풀고, 풀린 파일을 브라우저의 창고에 넣은 뒤 play/로 넘어간다. play/의 파일은 sw.js가 그 창고에서 내준다.
+// 열쇠는 주소의 # 뒤에 있어 서버로 가지 않는다. 한 번 열면 이 브라우저에 적어 두므로 다음부터는 # 없이도 열린다
+const $ = id => document.getElementById(id), KEY = 'rts.share.key', HOME = new URL('./', location.href);
+const say = (text, again = false) => { $('say').textContent = text; $('again').hidden = !again; if (again) $('bar').hidden = true; };
+const progress = f => { $('bar').hidden = false; $('bar').firstElementChild.style.width = `${Math.round(f * 100)}%`; };
+class Stop extends Error {}
+const bytes = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+async function load(url) {
+  const r = await fetch(url); if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  const all = Number(r.headers.get('content-length')) || 0, parts = [], reader = r.body.getReader(); let n = 0;
+  for (;;) { const { done, value } = await reader.read(); if (done) break; parts.push(value); n += value.length; if (all) progress(Math.min(1, n / all)); }
+  const out = new Uint8Array(n); let at = 0; for (const p of parts) { out.set(p, at); at += p.length; } return out;
+}
+async function unlock(sealed, key) {
+  let open;
+  try { open = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: sealed.subarray(0, 12) }, await crypto.subtle.importKey('raw', bytes(key), 'AES-GCM', false, ['decrypt']), sealed.subarray(12)); } catch { throw new Stop('이 링크로는 열 수 없습니다. 링크가 잘렸거나 새것으로 바뀌었습니다. 보내 준 사람에게 새 링크를 받아 주세요.'); }
+  return new Uint8Array(await new Response(new Blob([open]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+}
+async function start() {
+  say('여는 중…'); $('bar').hidden = true;
+  const given = new URLSearchParams(location.hash.slice(1)).get('k'), key = given ?? localStorage.getItem(KEY);
+  if (!key) throw new Stop('초대받은 사람만 할 수 있는 게임입니다. 받은 링크를 끝까지 그대로 열어 주세요.');
+  if (!('serviceWorker' in navigator) || !crypto.subtle || !('DecompressionStream' in window)) throw new Stop('이 브라우저에서는 열 수 없습니다. 크롬이나 엣지의 새 판에서, 시크릿 창이 아닌 보통 창으로 열어 주세요.');
+  const { v } = await (await fetch('version.json', { cache: 'no-store' })).json(), name = `rts-play-${v}`, play = new URL('play/', HOME);
+  // 열쇠가 맞는지는 푸는 것으로만 알 수 있다. 이미 푼 판이라도 다른 열쇠로 들어왔으면 다시 푼다
+  const ready = (await caches.has(name)) && (await (await caches.open(name)).match(new URL('ready', play))) && key === localStorage.getItem(KEY);
+  if (!ready) {
+    say('게임을 내려받는 중… 처음 한 번만 받습니다.');
+    const all = await unlock(await load(`game-${v}.bin`), key), size = new DataView(all.buffer).getUint32(0, true), list = JSON.parse(new TextDecoder().decode(all.subarray(4, 4 + size)));
+    say('준비하는 중…'); await caches.delete(name);
+    const store = await caches.open(name); let at = 4 + size;
+    for (const f of list) { await store.put(new URL(f.path, play), new Response(all.subarray(at, at + f.size), { headers: { 'content-type': f.type } })); at += f.size; }
+    await store.put(new URL('ready', play), new Response('1')); localStorage.setItem(KEY, key);
+    for (const old of await caches.keys()) if (old.startsWith('rts-play-') && old !== name) await caches.delete(old);
+  }
+  const reg = await navigator.serviceWorker.register('sw.js', { scope: './play/' }), worker = reg.active ?? reg.waiting ?? reg.installing;
+  if (worker.state !== 'activated') await new Promise(ok => worker.addEventListener('statechange', () => { if (worker.state === 'activated') ok(); }));
+  location.replace(new URL(`play/?v=${v}`, HOME));
+}
+const run = () => start().catch(e => { console.error(e); say(e instanceof Stop ? e.message : '게임을 받지 못했습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.', !(e instanceof Stop)); });
+$('again').addEventListener('click', run); window.addEventListener('hashchange', run); run();
+</script>
+</body>
+</html>
